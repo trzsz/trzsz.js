@@ -138,7 +138,7 @@ async function main() {
     }
 
     const mode = args.directory ? "D" : "R";
-    process.stdout.write(`\x1b7\x07::TRZSZ:TRANSFER:${mode}:${trzszVersion}:${uniqueId.padStart(13, "0")}\r\n`);
+    process.stdout.write(`\x1b7::TRZSZ:TRANSFER:${mode}:${trzszVersion}:${uniqueId.padStart(13, "0")}\r\n`);
 
     const transfer = new TrzszTransfer(realStdoutWriter as any, isRunningInWindows);
 
