@@ -7,7 +7,14 @@
 /* eslint-disable require-jsdoc */
 const fs = requireSafely("fs");
 const path = requireSafely("path");
-import { TrzszError, TrzszFileReader, TrzszFileWriter } from "./comm";
+import {
+  isRunningInWindows,
+  TrzszError,
+  TrzszFileReader,
+  TrzszFileWriter,
+  parseDirectoryMetadata,
+  validatePathComponent,
+} from "./comm";
 
 function requireSafely(name: string) {
   try {
@@ -27,7 +34,7 @@ function promisify1(fs: any, funcs: string[]) {
   }
 }
 
-promisify1(fs, ["rm", "rmdir", "unlink", "access"]);
+promisify1(fs, ["access"]);
 
 function promisify2(fs: any, funcs: string[]) {
   for (const func of funcs) {
@@ -45,7 +52,7 @@ function promisify2(fs: any, funcs: string[]) {
   }
 }
 
-promisify2(fs, ["stat", "mkdir", "readdir", "close", "open", "realpath", "write"]);
+promisify2(fs, ["stat", "lstat", "mkdir", "readdir", "close", "open", "realpath", "write", "rm", "rmdir", "unlink"]);
 
 async function fsRead(
   fd: number,
@@ -239,26 +246,25 @@ class NodefsFileWriter implements TrzszFileWriter {
   }
 
   public async deleteFile() {
-    if (!this.absPath || !(await fs.accessAsync(this.absPath))) {
+    if (!this.absPath) {
       return "";
     }
     try {
       await this.closeFile();
-      if (typeof fs.rm === "function") {
-        if (await fs.rmAsync(this.absPath, { recursive: true })) {
-          return this.absPath;
-        }
-      } else {
-        if (this.isDir) {
-          if (await fs.rmdirAsync(this.absPath, { recursive: true })) {
-            return this.absPath;
-          }
-        } else {
-          if (await fs.unlinkAsync(this.absPath)) {
-            return this.absPath;
-          }
-        }
+      const stats = await lstatOrNull(this.absPath);
+      if (!stats) {
+        return "";
       }
+      if (typeof fs.rm === "function") {
+        await fs.rmAsync(this.absPath, { recursive: true });
+      } else if (stats.isSymbolicLink()) {
+        await removeSymlink(this.absPath);
+      } else if (this.isDir) {
+        await fs.rmdirAsync(this.absPath, { recursive: true });
+      } else {
+        await fs.unlinkAsync(this.absPath);
+      }
+      return this.absPath;
     } catch (err) {
       console.log(`delete [${this.absPath}] failed`, err);
     }
@@ -266,96 +272,189 @@ class NodefsFileWriter implements TrzszFileWriter {
   }
 }
 
-async function getNewName(savePath: string, fileName: string) {
-  if (!(await fs.accessAsync(path.join(savePath, fileName)))) {
-    return fileName;
-  }
-  for (let i = 0; i < 1000; i++) {
-    const saveName = `${fileName}.${i}`;
-    if (!(await fs.accessAsync(path.join(savePath, saveName)))) {
-      return saveName;
+async function lstatOrNull(absPath: string) {
+  try {
+    return await fs.lstatAsync(absPath);
+  } catch (err) {
+    if (err.code === "ENOENT") {
+      return null;
     }
+    throw err;
+  }
+}
+
+/** Check lexical path containment without resolving symlinks. */
+export function isPathWithinDir(absPath: string, dirPath: string, allowSame: boolean) {
+  if (typeof absPath !== "string" || !absPath || typeof dirPath !== "string" || !dirPath) {
+    return false;
+  }
+
+  const relative = path.relative(path.resolve(dirPath), path.resolve(absPath));
+  if (!relative) {
+    return allowSame;
+  }
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+/** Match the Go receiver's two-level destination containment checks. */
+export function ensureDestinationPath(absPath: string, rootPath: string, localName: string) {
+  const localPath = path.join(rootPath, localName);
+  if (!isPathWithinDir(localPath, rootPath, false) || !isPathWithinDir(absPath, localPath, true)) {
+    throw new TrzszError(`Invalid destination path: ${absPath}`);
+  }
+}
+
+async function removeSymlink(absPath: string) {
+  try {
+    await fs.unlinkAsync(absPath);
+  } catch (unlinkError) {
+    if (!isRunningInWindows) {
+      throw unlinkError;
+    }
+    // Windows may require rmdir for directory symlinks and junctions
+    // on some Node versions.
+    try {
+      await fs.rmdirAsync(absPath);
+    } catch {
+      throw unlinkError;
+    }
+  }
+}
+
+function isPermissionError(err: any) {
+  return err && (err.code === "EACCES" || err.code === "EPERM" || err.errno === -13 || err.errno === -4048);
+}
+
+async function getNewName(savePath: string, fileName: string) {
+  const absPath = path.join(savePath, fileName);
+  try {
+    if (!(await lstatOrNull(absPath))) {
+      return fileName;
+    }
+    for (let i = 0; i < 1000; i++) {
+      const saveName = `${fileName}.${i}`;
+      if (!(await lstatOrNull(path.join(savePath, saveName)))) {
+        return saveName;
+      }
+    }
+  } catch (err) {
+    // lstat can fail before doCreateFile runs, for example when the receive
+    // directory has no search permission. Keep the same error as open().
+    if (isPermissionError(err)) {
+      throw new TrzszError(`No permission to write: ${absPath}`);
+    }
+    throw err;
   }
   throw new TrzszError("Fail to assign new file name");
 }
 
-async function doCreateFile(absPath: string) {
+async function doCreateFile(absPath: string, rootPath: string, localName: string) {
+  ensureDestinationPath(absPath, rootPath, localName);
+
   try {
+    const stats = await lstatOrNull(absPath);
+    if (stats && stats.isSymbolicLink()) {
+      await removeSymlink(absPath);
+    } else if (stats && stats.isDirectory()) {
+      throw new TrzszError(`Is a directory: ${absPath}`);
+    } else if (stats && !stats.isFile()) {
+      throw new TrzszError(`Not a regular file: ${absPath}`);
+    }
+
     return await fs.openAsync(absPath, "w");
   } catch (err) {
-    if (err.errno === -13 || err.errno === -4048) {
+    if (isPermissionError(err)) {
       throw new TrzszError(`No permission to write: ${absPath}`);
-    } else if (err.errno === -21 || err.errno === -4068) {
+    } else if (err.code === "EISDIR" || err.errno === -21 || err.errno === -4068) {
       throw new TrzszError(`Is a directory: ${absPath}`);
     }
     throw err;
   }
 }
 
-async function doCreateDirectory(absPath: string) {
-  if (!(await fs.accessAsync(absPath))) {
-    await fs.mkdirAsync(absPath, { recursive: true, mode: 0o755 });
-    return true;
+async function doCreateDirectory(absPath: string, rootPath: string, localName: string) {
+  ensureDestinationPath(absPath, rootPath, localName);
+
+  const stats = await lstatOrNull(absPath);
+  if (stats && stats.isSymbolicLink()) {
+    await removeSymlink(absPath);
+  } else if (stats) {
+    if (!stats.isDirectory()) {
+      throw new TrzszError(`Not a directory: ${absPath}`);
+    }
+    return false;
   }
-  const stats = await fs.statAsync(absPath);
-  if (!stats.isDirectory()) {
-    throw new TrzszError(`Not a directory: ${absPath}`);
-  }
-  return false;
+
+  // Create one component at a time. Never use recursive mkdir on an untrusted path.
+  await fs.mkdirAsync(absPath, { mode: 0o755 });
+  return true;
 }
 
 async function createFile(savePath: string, fileName: string, overwrite: boolean) {
-  const localName = overwrite ? fileName : await getNewName(savePath, fileName);
-  const absPath = path.join(savePath, localName);
-  const fd = await doCreateFile(absPath);
+  validatePathComponent(fileName);
+  const rootPath = path.resolve(savePath);
+  const localName = overwrite ? fileName : await getNewName(rootPath, fileName);
+  validatePathComponent(localName);
+  const absPath = path.join(rootPath, localName);
+  const fd = await doCreateFile(absPath, rootPath, localName);
   return new NodefsFileWriter(absPath, fileName, localName, fd);
 }
 
 export async function openSaveFile(saveParam: any, fileName: string, directory: boolean, overwrite: boolean) {
+  if (!saveParam || typeof saveParam.path !== "string" || !saveParam.path) {
+    throw new TrzszError("Invalid save directory");
+  }
+
+  const rootPath = path.resolve(saveParam.path);
   if (!directory) {
-    return createFile(saveParam.path, fileName, overwrite);
+    return createFile(rootPath, fileName, overwrite);
   }
 
-  const file = JSON.parse(fileName);
-  if (
-    !file.hasOwnProperty("path_name") ||
-    !file.hasOwnProperty("path_id") ||
-    !file.hasOwnProperty("is_dir") ||
-    file.path_name.length < 1
-  ) {
-    throw new TrzszError(`Invalid name: ${fileName}`);
-  }
-
-  fileName = file.path_name[file.path_name.length - 1];
+  const file = parseDirectoryMetadata(fileName);
   let localName: string;
   if (overwrite) {
     localName = file.path_name[0];
   } else {
+    if (
+      !saveParam.maps ||
+      typeof saveParam.maps.has !== "function" ||
+      typeof saveParam.maps.set !== "function" ||
+      typeof saveParam.maps.get !== "function"
+    ) {
+      throw new TrzszError("Invalid directory name map");
+    }
     if (saveParam.maps.has(file.path_id)) {
       localName = saveParam.maps.get(file.path_id);
     } else {
-      localName = await getNewName(saveParam.path, file.path_name[0]);
+      localName = await getNewName(rootPath, file.path_name[0]);
       saveParam.maps.set(file.path_id, localName);
     }
   }
+  validatePathComponent(localName);
 
-  let fullPath: string;
+  let parentPath = rootPath;
   if (file.path_name.length > 1) {
-    const p = path.join(saveParam.path, localName, ...file.path_name.slice(1, file.path_name.length - 1));
-    await doCreateDirectory(p);
-    fullPath = path.join(p, fileName);
-  } else {
-    fullPath = path.join(saveParam.path, localName);
-  }
-
-  if (file.is_dir === true) {
-    let absPath = "";
-    if (await doCreateDirectory(fullPath)) {
-      absPath = fullPath;
+    parentPath = path.join(rootPath, localName);
+    await doCreateDirectory(parentPath, rootPath, localName);
+    for (let i = 1; i < file.path_name.length - 1; i++) {
+      parentPath = path.join(parentPath, file.path_name[i]);
+      await doCreateDirectory(parentPath, rootPath, localName);
     }
-    return new NodefsFileWriter(absPath, fileName, localName, null, true);
   }
 
-  const fd = await doCreateFile(fullPath);
-  return new NodefsFileWriter(fullPath, fileName, localName, fd);
+  const absPath =
+    file.path_name.length > 1
+      ? path.join(parentPath, file.path_name[file.path_name.length - 1])
+      : path.join(rootPath, localName);
+
+  if (file.is_dir) {
+    let createdPath = "";
+    if (await doCreateDirectory(absPath, rootPath, localName)) {
+      createdPath = absPath;
+    }
+    return new NodefsFileWriter(createdPath, file.path_name[file.path_name.length - 1], localName, null, true);
+  }
+
+  const fd = await doCreateFile(absPath, rootPath, localName);
+  return new NodefsFileWriter(absPath, file.path_name[file.path_name.length - 1], localName, fd);
 }

@@ -6,7 +6,7 @@
 
 /* eslint-disable require-jsdoc */
 
-import { TrzszError, TrzszFileReader, TrzszFileWriter } from "./comm";
+import { TrzszError, TrzszFileReader, TrzszFileWriter, parseDirectoryMetadata, validatePathComponent } from "./comm";
 
 export class BrowserFileReader implements TrzszFileReader {
   private closed: boolean = false;
@@ -208,21 +208,35 @@ export async function selectSaveDirectory(): Promise<FileSystemDirectoryHandle |
   }
 }
 
-async function getNewName(dirHandle: FileSystemDirectoryHandle, fileName: string) {
-  const nameSet = new Set();
-  // @ts-ignore
-  for await (const entry of dirHandle.values()) {
-    nameSet.add(entry.name);
+async function entryExists(dirHandle: FileSystemDirectoryHandle, name: string) {
+  try {
+    await dirHandle.getFileHandle(name);
+    return true;
+  } catch (err) {
+    if (err.name === "TypeMismatchError") {
+      // The entry exists, but it is a directory rather than a file.
+      return true;
+    }
+    if (err.name === "NotFoundError") {
+      // No entry with this name exists.
+      return false;
+    }
+    throw err;
   }
-  if (!nameSet.has(fileName)) {
+}
+
+async function getNewName(dirHandle: FileSystemDirectoryHandle, fileName: string) {
+  // Let the file-system handle resolve names using the destination volume's case rules.
+  if (!(await entryExists(dirHandle, fileName))) {
     return fileName;
   }
   for (let i = 0; i < 1000; i++) {
     const saveName = `${fileName}.${i}`;
-    if (!nameSet.has(saveName)) {
+    if (!(await entryExists(dirHandle, saveName))) {
       return saveName;
     }
   }
+  throw new TrzszError("Fail to assign new file name");
 }
 
 async function doCreateFile(handle: FileSystemDirectoryHandle, fullPath: string[]) {
@@ -254,28 +268,33 @@ async function doCreateDirectory(handle: FileSystemDirectoryHandle, fullPath: st
 }
 
 async function createFile(handle: FileSystemDirectoryHandle, fileName: string, overwrite: boolean) {
+  validatePathComponent(fileName);
   const localName = overwrite ? fileName : await getNewName(handle, fileName);
+  validatePathComponent(localName);
   const writer = await doCreateFile(handle, [handle.name, localName]);
   return new BrowserFileWriter(fileName, localName, writer);
 }
 
 export async function openSaveFile(saveParam: any, fileName: string, directory: boolean, overwrite: boolean) {
+  if (!saveParam || !saveParam.handle) {
+    throw new TrzszError("Invalid save directory");
+  }
   const rootHandle = saveParam.handle as FileSystemDirectoryHandle;
   if (!directory) {
     return await createFile(rootHandle, fileName, overwrite);
   }
 
-  const file = JSON.parse(fileName);
-  if (
-    !file.hasOwnProperty("path_name") ||
-    !file.hasOwnProperty("path_id") ||
-    !file.hasOwnProperty("is_dir") ||
-    file.path_name.length < 1
-  ) {
-    throw new TrzszError(`Invalid name: ${fileName}`);
-  }
-
+  const file = parseDirectoryMetadata(fileName);
   fileName = file.path_name[file.path_name.length - 1];
+  if (
+    !overwrite &&
+    (!saveParam.maps ||
+      typeof saveParam.maps.has !== "function" ||
+      typeof saveParam.maps.set !== "function" ||
+      typeof saveParam.maps.get !== "function")
+  ) {
+    throw new TrzszError("Invalid directory name map");
+  }
   let localName: string;
   if (overwrite) {
     localName = file.path_name[0];
@@ -287,7 +306,10 @@ export async function openSaveFile(saveParam: any, fileName: string, directory: 
       saveParam.maps.set(file.path_id, localName);
     }
   }
+  validatePathComponent(localName);
 
+  // The File System Access API does not expose lstat-style symlink metadata.
+  // Use directory-relative handles and validate each path component.
   let dirHandle = rootHandle;
   const fullPath: string[] = [rootHandle.name, localName];
   if (file.path_name.length > 1) {

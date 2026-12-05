@@ -6,13 +6,125 @@
 
 import { getEscapeChars } from "../src/escape";
 import { TrzszTransfer } from "../src/transfer";
-import { strToUint8, uint8ToStr, decodeBuffer, TmuxMode, TrzszError } from "../src/comm";
+import { strToUint8, uint8ToStr, encodeBuffer, decodeBuffer, isRunningInWindows, TmuxMode, TrzszError } from "../src/comm";
 
 /* eslint-disable require-jsdoc */
 
 async function sleep(timeout: number) {
   return new Promise((resolve) => setTimeout(resolve, timeout));
 }
+
+async function expectInvalidReceivedName(fileName: string, directory: boolean = false) {
+  const writer = jest.fn();
+  const trzsz: any = new TrzszTransfer(writer);
+  trzsz.transferConfig.directory = directory;
+  trzsz.addReceivedData(`#NUM:1\n#NAME:${encodeBuffer(fileName)}\n`);
+
+  const openSaveFile = jest.fn();
+  await expect(trzsz.recvFiles("param", openSaveFile, null)).rejects.toThrow();
+  expect(openSaveFile).not.toHaveBeenCalled();
+}
+
+test("download rejects invalid file names", async () => {
+  for (const fileName of ["", ".", "..", "../outside", "..\\outside", "/outside", "\\outside", "a/b", "a\\b", "bad\0name"]) {
+    await expectInvalidReceivedName(fileName);
+  }
+});
+
+test("download rejects invalid directory metadata", async () => {
+  const invalidNames = [
+    "{",
+    JSON.stringify({ path_id: 0, path_name: [], is_dir: false }),
+    JSON.stringify({ path_id: 0, path_name: ["root", "..", "file"], is_dir: false }),
+    JSON.stringify({ path_id: 0, path_name: ["root", "../outside"], is_dir: false }),
+    JSON.stringify({ path_id: 0, path_name: ["root", "a\\b"], is_dir: false }),
+    JSON.stringify({ path_id: -1, path_name: ["root"], is_dir: true }),
+    JSON.stringify({ path_id: 1.5, path_name: ["root"], is_dir: true }),
+    JSON.stringify({ path_id: "0", path_name: ["root"], is_dir: true }),
+    JSON.stringify({ path_id: 0, path_name: ["root"], is_dir: "true" }),
+    JSON.stringify({ path_id: 0, path_name: "root", is_dir: true }),
+    JSON.stringify({ path_id: 0, path_name: [null], is_dir: true }),
+    JSON.stringify({ path_id: null, path_name: ["root"], is_dir: true }),
+    JSON.stringify({ path_id: Number.MAX_SAFE_INTEGER + 1, path_name: ["root"], is_dir: true }),
+    JSON.stringify({ path_name: ["root"], is_dir: true }),
+  ];
+
+  for (const fileName of invalidNames) {
+    await expectInvalidReceivedName(fileName, true);
+  }
+});
+
+test("download accepts valid directory metadata", async () => {
+  const file = {
+    closeFile: jest.fn(),
+    getLocalName: jest.fn().mockReturnValue("root.0"),
+    getFileName: jest.fn().mockReturnValue("empty"),
+    isDir: jest.fn().mockReturnValue(true),
+  };
+  const openSaveFile = jest.fn().mockResolvedValue(file);
+  const writer = jest.fn();
+  const trzsz: any = new TrzszTransfer(writer);
+  trzsz.transferConfig.directory = true;
+
+  const metadata = JSON.stringify({
+    path_id: 0,
+    path_name: ["root", "nested", "empty"],
+    is_dir: true,
+  });
+  trzsz.addReceivedData(`#NUM:1\n#NAME:${encodeBuffer(metadata)}\n`);
+
+  const localNames = await trzsz.recvFiles("param", openSaveFile, null);
+  expect(localNames).toStrictEqual(["root.0"]);
+  expect(openSaveFile).toHaveBeenCalledWith("param", metadata, true, false);
+});
+
+test("download rejects Windows special path components", async () => {
+  if (!isRunningInWindows) {
+    return;
+  }
+
+  for (const fileName of [
+    "file:stream",
+    "CON",
+    "con.txt",
+    "PRN.log",
+    "NUL.txt",
+    "AUX",
+    "COM1",
+    "LPT9.data",
+    "COM¹",
+    "name.",
+    "name ",
+    " leading-space",
+  ]) {
+    await expectInvalidReceivedName(fileName);
+  }
+});
+
+test("download rejects Windows special directory path components", async () => {
+  if (!isRunningInWindows) {
+    return;
+  }
+
+  for (const component of [
+    "file:stream",
+    "CON",
+    "con.txt",
+    "PRN.log",
+    "NUL.txt",
+    "AUX",
+    "COM1",
+    "LPT9.data",
+    "COM¹",
+    "CONIN$",
+    "CONOUT$.txt",
+    "name.",
+    "name ",
+    " leading-space",
+  ]) {
+    await expectInvalidReceivedName(JSON.stringify({ path_id: 0, path_name: ["root", component], is_dir: false }), true);
+  }
+});
 
 test("upload files using base64 mode", async () => {
   const file = {

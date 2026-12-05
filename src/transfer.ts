@@ -22,6 +22,7 @@ import {
   ProgressCallback,
   stripTmuxStatusLine,
   tmuxRefreshClient,
+  validateReceivedFileName,
 } from "./comm";
 
 /* eslint-disable require-jsdoc */
@@ -518,6 +519,7 @@ export class TrzszTransfer {
     progressCallback: ProgressCallback,
   ) {
     const fileName = await this.recvString("NAME");
+    validateReceivedFileName(fileName, directory);
     const file = await openSaveFile(saveParam, fileName, directory, overwrite);
     this.createdFiles.push(file);
     await this.sendString("SUCC", file.getLocalName());

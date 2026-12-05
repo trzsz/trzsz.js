@@ -394,3 +394,101 @@ export function setupConsoleOutput() {
     process.stdout.write(" ".repeat(pad) + s + "\r\n");
   }
 }
+
+export interface DirectoryFileMetadata {
+  path_id: number;
+  path_name: string[];
+  is_dir: boolean;
+}
+
+function formatInvalidPathComponent(component: any): string {
+  try {
+    if (typeof component === "number" && !Number.isFinite(component)) {
+      return String(component);
+    }
+    return JSON.stringify(component) ?? String(component);
+  } catch {
+    try {
+      return String(component);
+    } catch {
+      return "<unprintable>";
+    }
+  }
+}
+
+/** Validate one untrusted path component, independent of the host path separator. */
+export function validatePathComponent(component: any) {
+  if (
+    typeof component !== "string" ||
+    component.length === 0 ||
+    component === "." ||
+    component === ".." ||
+    component.indexOf("/") >= 0 ||
+    component.indexOf("\\") >= 0 ||
+    component.indexOf("\0") >= 0
+  ) {
+    throw new TrzszError(`Invalid path component: ${formatInvalidPathComponent(component)}`);
+  }
+
+  if (isRunningInWindows) {
+    if (
+      component.indexOf(":") >= 0 ||
+      component.charAt(0) === " " ||
+      component.endsWith(" ") ||
+      component.endsWith(".")
+    ) {
+      throw new TrzszError(`Invalid Windows path component: ${formatInvalidPathComponent(component)}`);
+    }
+
+    // Windows treats device names as special even when an extension is present.
+    const baseName = component
+      .split(".", 1)[0]
+      .replace(/[ .]+$/g, "")
+      .toUpperCase();
+    if (/^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$)$/.test(baseName) || /^(COM|LPT)([1-9]|[¹²³])$/.test(baseName)) {
+      throw new TrzszError(`Invalid Windows device name: ${formatInvalidPathComponent(component)}`);
+    }
+  }
+}
+
+/** Parse and validate the JSON metadata used for directory transfers. */
+export function parseDirectoryMetadata(fileName: string): DirectoryFileMetadata {
+  let metadata: any;
+  try {
+    metadata = JSON.parse(fileName);
+  } catch (err) {
+    throw new TrzszError(`Invalid name: ${fileName}`);
+  }
+
+  if (
+    !metadata ||
+    typeof metadata !== "object" ||
+    Array.isArray(metadata) ||
+    !Object.prototype.hasOwnProperty.call(metadata, "path_name") ||
+    !Object.prototype.hasOwnProperty.call(metadata, "path_id") ||
+    !Object.prototype.hasOwnProperty.call(metadata, "is_dir") ||
+    !Array.isArray(metadata.path_name) ||
+    metadata.path_name.length < 1 ||
+    typeof metadata.path_id !== "number" ||
+    !Number.isSafeInteger(metadata.path_id) ||
+    metadata.path_id < 0 ||
+    typeof metadata.is_dir !== "boolean"
+  ) {
+    throw new TrzszError(`Invalid name: ${fileName}`);
+  }
+
+  for (const component of metadata.path_name) {
+    validatePathComponent(component);
+  }
+
+  return metadata as DirectoryFileMetadata;
+}
+
+/** Validate a regular file name or directory-transfer metadata before opening a local file. */
+export function validateReceivedFileName(fileName: string, directory: boolean) {
+  if (directory) {
+    parseDirectoryMetadata(fileName);
+  } else {
+    validatePathComponent(fileName);
+  }
+}
