@@ -17,12 +17,27 @@ app.use(express.static("."));
 let shellID = 0;
 const shellArr = [];
 
-app.post("/shell/create", (req, res) => {
-  const id = ++shellID;
+app.post("/shell/create", (_req, res) => {
+  const id = shellID + 1;
   console.log(`create shell: id=${id}`);
 
   const cmd = os.platform() === "win32" ? "powershell.exe" : "bash";
-  shellArr[id] = pty.spawn(cmd, [], { name: "xterm-color", encoding: null });
+  let shell;
+
+  try {
+    shell = pty.spawn(cmd, [], { name: "xterm-color", encoding: null });
+  } catch (err) {
+    console.error(`failed to spawn shell: id=${id}, command=${cmd}`, err);
+    return res.status(500).json({ error: "Failed to start shell" });
+  }
+
+  shellID = id;
+  shellArr[id] = shell;
+
+  shell.onExit(({ exitCode, signal }) => {
+    console.log(`shell exited: id=${id}, exitCode=${exitCode}, signal=${signal}`);
+    delete shellArr[id];
+  });
 
   res.json({ id: id, is_win: os.platform() === "win32" });
 });
@@ -33,6 +48,10 @@ app.post("/shell/resize/:id", (req, res) => {
   console.log(`resize shell: id=${id}, cols=${cols}, rows=${rows}`);
 
   const shell = shellArr[id];
+  if (!shell) {
+    return res.status(404).json({ error: "Shell not found" });
+  }
+
   shell.resize(cols, rows);
 
   res.json({ id: id, cols: cols, rows: rows });
@@ -40,15 +59,43 @@ app.post("/shell/resize/:id", (req, res) => {
 
 app.ws("/shell/ws/:id", function (ws, req) {
   const id = Number(req.params.id);
+
+  ws.on("error", (err) => {
+    console.error(`websocket error: id=${id}`, err);
+  });
+
   const shell = shellArr[id];
+  if (!shell) {
+    ws.close(1008, "Shell not found");
+    return;
+  }
 
-  shell.on("data", (data) => ws.send(data));
+  let shellExited = false;
 
-  ws.on("message", (message) => shell.write(message));
+  shell.on("data", (data) => {
+    if (ws.readyState === 1) {
+      ws.send(data);
+    }
+  });
+
+  shell.onExit(() => {
+    shellExited = true;
+    if (ws.readyState === 1) {
+      ws.close();
+    }
+  });
+
+  ws.on("message", (message) => {
+    if (!shellExited) {
+      shell.write(message);
+    }
+  });
 
   ws.on("close", () => {
     console.log(`close shell: id=${id}`);
-    shell.destroy();
+    if (!shellExited) {
+      shell.destroy();
+    }
   });
 });
 

@@ -14,25 +14,54 @@ require("express-ws")(app);
 
 app.use(express.static("."));
 
-app.get("/is_win", function (req, res) {
+app.get("/is_win", function (_req, res) {
   res.send(os.platform() === "win32");
 });
 
 app.ws("/ws/shell", function (ws, req) {
   console.log("create shell");
 
-  const cmd = os.platform() === "win32" ? "powershell.exe" : "bash";
-  const shell = pty.spawn(cmd, [], {
-    name: "xterm-color",
-    cols: Number(req.query.cols),
-    rows: Number(req.query.rows),
-    encoding: null,
+  ws.on("error", (err) => {
+    console.error("websocket error:", err);
   });
 
-  shell.on("data", (data) => ws.send(data));
+  const cmd = os.platform() === "win32" ? "powershell.exe" : "bash";
+  let shell;
+
+  try {
+    shell = pty.spawn(cmd, [], {
+      name: "xterm-color",
+      cols: Number(req.query.cols),
+      rows: Number(req.query.rows),
+      encoding: null,
+    });
+  } catch (err) {
+    console.error(`failed to spawn shell [${cmd}]:`, err);
+    ws.close(1011, "Failed to start shell");
+    return;
+  }
+
+  let shellExited = false;
+
+  shell.on("data", (data) => {
+    if (ws.readyState === 1) {
+      ws.send(data);
+    }
+  });
+
+  shell.onExit(({ exitCode, signal }) => {
+    shellExited = true;
+    console.log(`shell exited: exitCode=${exitCode}, signal=${signal}`);
+    if (ws.readyState === 1) {
+      ws.close();
+    }
+  });
 
   ws.on("message", (message) => {
-    data = JSON.parse(message);
+    if (shellExited) {
+      return;
+    }
+    const data = JSON.parse(message.toString());
     if (data.input) {
       shell.write(data.input);
     } else if (data.binary) {
@@ -44,8 +73,9 @@ app.ws("/ws/shell", function (ws, req) {
   });
 
   ws.on("close", () => {
-    console.log("close shell");
-    shell.destroy();
+    if (!shellExited) {
+      shell.destroy();
+    }
   });
 });
 
